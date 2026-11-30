@@ -2,6 +2,14 @@ services:
   reader:
     build:
       context: ./frontend
+      network: host
+      args:
+        HTTP_PROXY: ${BOOKREADER_BUILD_HTTP_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}
+        HTTPS_PROXY: ${BOOKREADER_BUILD_HTTP_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}
+        http_proxy: ${BOOKREADER_BUILD_HTTP_PROXY:-${https_proxy:-${http_proxy:-}}}
+        https_proxy: ${BOOKREADER_BUILD_HTTP_PROXY:-${https_proxy:-${http_proxy:-}}}
+        NO_PROXY: localhost,127.0.0.1,::1,api
+        no_proxy: localhost,127.0.0.1,::1,api
     ports:
       - "${BOOKREADER_BIND:-127.0.0.1}:${BOOKREADER_PORT:-4173}:80"
     depends_on:
@@ -11,6 +19,14 @@ services:
   api:
     build:
       context: ./backend
+      network: host
+      args:
+        HTTP_PROXY: ${BOOKREADER_BUILD_HTTP_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}
+        HTTPS_PROXY: ${BOOKREADER_BUILD_HTTP_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}
+        http_proxy: ${BOOKREADER_BUILD_HTTP_PROXY:-${https_proxy:-${http_proxy:-}}}
+        https_proxy: ${BOOKREADER_BUILD_HTTP_PROXY:-${https_proxy:-${http_proxy:-}}}
+        NO_PROXY: localhost,127.0.0.1,::1,api
+        no_proxy: localhost,127.0.0.1,::1,api
     environment:
       BOOKS_DIR: /data/books
       MODELS_DIR: /data/models

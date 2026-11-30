@@ -12,6 +12,8 @@ docker compose up --build
 
 Open <http://localhost:4173>. By default the app is bound to `127.0.0.1` only. To use another local port, set `BOOKREADER_PORT` (for example, `BOOKREADER_PORT=8080 docker compose up --build`). To expose it on a trusted LAN, explicitly set `BOOKREADER_BIND=0.0.0.0`. Add PDFs with **Choose a PDF**; alternatively, copy them into `./books` and reload the library. Data and model directories are mounted from the host.
 
+If Docker Hub is blocked on your network, make sure Docker Engine is configured to use your VPN/proxy for image pulls. The `BookReader` launcher also detects common host HTTP proxies (including `127.0.0.1:8118`) and passes the working one into image build steps such as npm and apt. When using `docker compose up --build` directly, set `BOOKREADER_BUILD_HTTP_PROXY` in `.env` (see `.env.example`), for example `BOOKREADER_BUILD_HTTP_PROXY=http://127.0.0.1:8118`. A SOCKS-only tunnel is not an HTTP proxy: use its local HTTP/Privoxy endpoint for build steps. The Compose build network is set to host so these build steps can reach a proxy bound to the host's loopback interface.
+
 Run `./scripts/install-command.sh` once to install the `BookReader` command in `~/.local/bin`. After that, `BookReader` starts Compose in the project directory, even if called from elsewhere. Use `BookReader down` to stop it; Compose output stays attached so `Ctrl+C` stops the stack. If `~/.local/bin` is not on `PATH`, add it to your shell's PATH.
 
 ## Read aloud
