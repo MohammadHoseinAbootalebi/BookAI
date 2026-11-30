@@ -39,6 +39,25 @@ function getStoredTheme() {
   try { return localStorage.getItem('bookreader-theme') === 'dark' ? 'dark' : 'light' } catch { return 'light' }
 }
 
+function buildTextWordIndex(layer) {
+  const words = []
+  const nodes = new WeakMap()
+  const walker = window.document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+  let node
+  while ((node = walker.nextNode())) {
+    const matches = [...node.textContent.matchAll(/\S+/g)]
+    nodes.set(node, { firstWord: words.length, matches })
+    for (const match of matches) words.push({ node, start: match.index, length: match[0].length })
+  }
+  return { words, nodes }
+}
+
+function getWordIndexAtPoint(index, node, offset) {
+  const entry = index?.nodes.get(node)
+  if (!entry) return 0
+  return entry.firstWord + entry.matches.filter((match) => match.index + match[0].length <= offset).length
+}
+
 export default function App() {
   const [books, setBooks] = useState([])
   const [activeName, setActiveName] = useState('')
@@ -59,6 +78,8 @@ export default function App() {
   const [hasSelection, setHasSelection] = useState(false)
   const [selectedText, setSelectedText] = useState('')
   const [selectedRects, setSelectedRects] = useState([])
+  const [selectionAction, setSelectionAction] = useState(null)
+  const [activeWordRect, setActiveWordRect] = useState(null)
   const [kokoroAvailable, setKokoroAvailable] = useState(null)
   const canvasRef = useRef(null)
   const textLayerRef = useRef(null)
@@ -72,8 +93,11 @@ export default function App() {
   const audioRef = useRef(null)
   const audioUrlsRef = useRef(new Set())
   const pageTextRef = useRef('')
+  const textWordIndexRef = useRef(null)
   const loadTokenRef = useRef(0)
   const speechGenerationRef = useRef(0)
+  const selectedWordIndexRef = useRef(0)
+  const activeWordIndexRef = useRef(-1)
 
   const refreshBooks = useCallback(async () => {
     try {
@@ -109,10 +133,13 @@ export default function App() {
         setHasSelection(false)
         setSelectedText('')
         setSelectedRects([])
+        setSelectionAction(null)
         return
       }
+      const range = selection.getRangeAt(0)
       const pageRect = page.getBoundingClientRect()
-      const rects = [...selection.getRangeAt(0).getClientRects()].map((rect) => ({
+      const clientRects = [...range.getClientRects()]
+      const rects = clientRects.map((rect) => ({
         x: (rect.left - pageRect.left) / pageRect.width,
         y: (rect.top - pageRect.top) / pageRect.height,
         width: rect.width / pageRect.width,
@@ -121,6 +148,20 @@ export default function App() {
       setHasSelection(rects.length > 0)
       setSelectedText(text)
       setSelectedRects(rects)
+      const startWordIndex = getWordIndexAtPoint(textWordIndexRef.current, range.startContainer, range.startOffset)
+      selectedWordIndexRef.current = startWordIndex
+      const firstRect = clientRects.find((rect) => rect.width > 0 && rect.height > 0)
+      const action = firstRect ? (() => {
+        const halfWidth = Math.max(0, Math.min(160, (pageRect.width - 16) / 2))
+        const center = firstRect.left - pageRect.left + firstRect.width / 2
+        const above = firstRect.top - pageRect.top >= 46
+        return {
+          left: Math.max(halfWidth + 8, Math.min(pageRect.width - halfWidth - 8, center)),
+          top: above ? firstRect.top - pageRect.top - 8 : firstRect.bottom - pageRect.top + 8,
+          below: !above,
+        }
+      })() : null
+      setSelectionAction(action)
     }
     window.document.addEventListener('selectionchange', updateSelection)
     return () => window.document.removeEventListener('selectionchange', updateSelection)
@@ -151,6 +192,8 @@ export default function App() {
     setSpeechStatus('')
     textLayerRef.current?.querySelectorAll('.speaking').forEach((element) => element.classList.remove('speaking'))
     if (window.CSS?.highlights) window.CSS.highlights.delete('bookreader-current-word')
+    activeWordIndexRef.current = -1
+    setActiveWordRect(null)
   }, [])
 
   const closeDocument = useCallback(() => {
@@ -219,6 +262,7 @@ export default function App() {
     const layer = textLayerRef.current
     layer.replaceChildren()
     pageTextRef.current = ''
+    textWordIndexRef.current = null
     setSpeechReady(false)
     const renderPage = async () => {
       try {
@@ -245,6 +289,7 @@ export default function App() {
         setSpeechReady(Boolean(pageTextRef.current))
         const textLayer = new TextLayer({ textContentSource: text, container: layer, viewport })
         await textLayer.render()
+        if (!cancelled) textWordIndexRef.current = buildTextWordIndex(layer)
       } catch (err) {
         if (!cancelled && err?.name !== 'RenderingCancelledException') setError(`Could not render page ${pageNumber}: ${err.message}`)
       }
@@ -280,6 +325,7 @@ export default function App() {
     setHasSelection(false)
     setSelectedText('')
     setSelectedRects([])
+    setSelectionAction(null)
   }
 
   const removeAnnotation = (id) => {
@@ -315,12 +361,39 @@ export default function App() {
     } catch (err) { setError(err.message || 'Could not remove this book.') }
   }
 
-  const readPage = async () => {
-    if (playing) { stopSpeech(); return }
-    const text = pageTextRef.current
-    if (!text) { setSpeechStatus('This page has no selectable text to read.'); return }
+  const showActiveWord = (wordIndex) => {
+    if (activeWordIndexRef.current === wordIndex) return
+    const range = window.document.createRange()
+    const word = textWordIndexRef.current?.words[wordIndex]
+    if (!word) return
+    range.setStart(word.node, word.start)
+    range.setEnd(word.node, word.start + word.length)
+    const rect = range.getBoundingClientRect()
+    const pageRect = textLayerRef.current?.parentElement?.getBoundingClientRect()
+    if (!pageRect || !rect.width || !rect.height) return
+    activeWordIndexRef.current = wordIndex
+    setActiveWordRect({
+      left: rect.left - pageRect.left,
+      top: rect.top - pageRect.top,
+      width: rect.width,
+      height: rect.height,
+    })
+    word.node.parentElement?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }
+
+  const readPage = async (startWordIndex = 0, fromSelection = false) => {
+    if (playing && !fromSelection) { stopSpeech(); return }
+    if (fromSelection) stopSpeech()
+    const fullText = pageTextRef.current
+    if (!fullText) { setSpeechStatus('This page has no selectable text to read.'); return }
+    const pageWordOffsets = [...fullText.matchAll(/\S+/g)].map((match) => match.index)
+    const startIndex = Math.max(0, Math.min(pageWordOffsets.length - 1, startWordIndex))
+    const startChar = pageWordOffsets[startIndex] || 0
+    const text = fullText.slice(startChar)
     setError('')
     setSpeechStatus(speechMode === 'browser' ? 'Reading this page…' : 'Preparing page audio…')
+    activeWordIndexRef.current = -1
+    setActiveWordRect(null)
     setPlaying(true)
     if (speechMode === 'browser') {
       if (!('speechSynthesis' in window)) {
@@ -338,28 +411,7 @@ export default function App() {
         const before = text.slice(0, event.charIndex).match(/\S+/g)?.length || 0
         const word = words[before]
         if (!word) return
-        const walker = window.document.createTreeWalker(textLayerRef.current, NodeFilter.SHOW_TEXT)
-        let node
-        let remaining = before
-        while ((node = walker.nextNode())) {
-          const count = (node.textContent.match(/\S+/g) || []).length
-          if (remaining < count) {
-            const target = node.parentElement
-            const matches = [...node.textContent.matchAll(/\S+/g)]
-            const match = matches[remaining]
-            if (match && window.CSS?.highlights && window.Highlight) {
-              const range = window.document.createRange()
-              range.setStart(node, match.index)
-              range.setEnd(node, match.index + match[0].length)
-              window.CSS.highlights.set('bookreader-current-word', new window.Highlight(range))
-            } else {
-              target?.classList.add('speaking')
-            }
-            target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-            break
-          }
-          remaining -= count
-        }
+        showActiveWord(startIndex + before)
       }
       utterance.onend = () => { utteranceRef.current = null; setPlaying(false); setSpeechStatus('Page finished.') }
       utterance.onerror = (event) => {
@@ -426,28 +478,7 @@ export default function App() {
         return { url, timings }
       }
       const findWord = (wordIndex) => {
-        const layer = textLayerRef.current
-        if (!layer) return
-        const walker = window.document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
-        let node
-        let remaining = wordIndex
-        while ((node = walker.nextNode())) {
-          const matches = [...node.textContent.matchAll(/\S+/g)]
-          if (remaining < matches.length) {
-            const match = matches[remaining]
-            const range = window.document.createRange()
-            range.setStart(node, match.index)
-            range.setEnd(node, match.index + match[0].length)
-            if (window.CSS?.highlights && window.Highlight) {
-              window.CSS.highlights.set('bookreader-current-word', new window.Highlight(range))
-            } else {
-              node.parentElement?.classList.add('speaking')
-            }
-            node.parentElement?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-            return
-          }
-          remaining -= matches.length
-        }
+        showActiveWord(startIndex + wordIndex)
       }
       const pageWords = text.match(/\S+/g) || []
       const chunkWordOffsets = grouped.map((_, index) => grouped.slice(0, index).join(' ').match(/\S+/g)?.length || 0)
@@ -460,18 +491,44 @@ export default function App() {
         let nextAudio = index + 1 < grouped.length
           ? fetchAudio(index + 1).then((value) => ({ value }), (error) => ({ error }))
           : null
-        audio.ontimeupdate = () => {
-          if (!audio.duration || !chunkWords.length) return
-          let word = Math.floor(audio.currentTime / audio.duration * chunkWords.length)
-          if (timings.length === chunkWords.length) {
-            const aligned = timings.findIndex((timing) => audio.currentTime >= timing.start && audio.currentTime < timing.end)
-            if (aligned >= 0) word = aligned
-            else if (audio.currentTime >= timings[timings.length - 1].end) word = chunkWords.length - 1
-          }
-          word = Math.max(0, Math.min(chunkWords.length - 1, word))
-          findWord(Math.min(pageWords.length - 1, chunkWordOffsets[index] + word))
+        let wordBoundaries = timings.length === chunkWords.length ? timings : null
+        const estimateWordBoundaries = () => {
+          if (wordBoundaries || !Number.isFinite(audio.duration) || audio.duration <= 0) return
+          const weights = chunkWords.map((word) => Math.max(1, [...word].filter((character) => /[\p{L}\p{N}]/u.test(character)).length) + (/[,;:]$/.test(word) ? 2 : /[.!?]$/.test(word) ? 4 : 0))
+          const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
+          let elapsed = 0
+          wordBoundaries = weights.map((weight) => {
+            const start = elapsed
+            elapsed += audio.duration * weight / totalWeight
+            return { start, end: elapsed }
+          })
         }
+        audio.onloadedmetadata = estimateWordBoundaries
+        let lastWord = -1
+        let frameId = 0
+        const syncHighlight = () => {
+          if (generation !== speechGenerationRef.current || audio.paused || audio.ended) return
+          estimateWordBoundaries()
+          if (!wordBoundaries?.length) { frameId = requestAnimationFrame(syncHighlight); return }
+          const currentTime = audio.currentTime
+          let low = 0
+          let high = wordBoundaries.length
+          while (low < high) {
+            const middle = (low + high) >> 1
+            if (wordBoundaries[middle].end <= currentTime) low = middle + 1
+            else high = middle
+          }
+          const word = Math.max(0, Math.min(chunkWords.length - 1, low))
+          if (word !== lastWord) {
+            lastWord = word
+            findWord(Math.min(pageWords.length - 1, chunkWordOffsets[index] + word))
+          }
+          frameId = requestAnimationFrame(syncHighlight)
+        }
+        audio.onplay = () => { cancelAnimationFrame(frameId); frameId = requestAnimationFrame(syncHighlight) }
+        audio.onpause = () => cancelAnimationFrame(frameId)
         audio.onended = async () => {
+          cancelAnimationFrame(frameId)
           URL.revokeObjectURL(url)
           audioUrls.delete(url)
           if (generation !== speechGenerationRef.current || controller.signal.aborted) return
@@ -489,6 +546,7 @@ export default function App() {
           }
         }
         audio.onerror = () => {
+          cancelAnimationFrame(frameId)
           URL.revokeObjectURL(url)
           audioUrls.delete(url)
           if (generation !== speechGenerationRef.current) return
@@ -576,7 +634,7 @@ export default function App() {
             </div>
           <div className="page-stage" ref={stageRef}>
               {busy && <div className="loading-state"><span className="spinner" />Opening your book…</div>}
-              <div className="page-wrap" style={{ display: busy ? 'none' : 'block' }}><canvas ref={canvasRef} /><div ref={textLayerRef} className="textLayer" />{pageAnnotations.map((annotation) => annotation.rects.map((rect, index) => <span key={`${annotation.id}-${index}`} className={`annotation-mark ${annotation.color}`} style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%`, height: `${rect.height * 100}%` }} title={annotation.note || annotation.text} />))}</div>
+              <div className="page-wrap" style={{ display: busy ? 'none' : 'block' }}><canvas ref={canvasRef} /><div ref={textLayerRef} className="textLayer" />{activeWordRect && <span className="active-word-overlay" aria-hidden="true" style={activeWordRect} />}{selectionAction && hasSelection && <div className={`selection-play${selectionAction.below ? ' below' : ''}`} role="toolbar" aria-label="Selected text actions" style={{ left: selectionAction.left, top: selectionAction.top }} onMouseDown={(event) => event.preventDefault()}><button type="button" onClick={() => { const wordIndex = selectedWordIndexRef.current; setSelectionAction(null); readPage(wordIndex, true) }}>▶ Play</button><span>{selectedText.length > 36 ? `${selectedText.slice(0, 36)}…` : selectedText}</span></div>}{pageAnnotations.map((annotation) => annotation.rects.map((rect, index) => <span key={`${annotation.id}-${index}`} className={`annotation-mark ${annotation.color}`} style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%`, height: `${rect.height * 100}%` }} title={annotation.note || annotation.text} />))}</div>
             </div>
             {pageAnnotations.length > 0 && <div className="annotation-list" aria-label="Annotations on this page"><span className="annotation-list-title">ON THIS PAGE <small>{pageAnnotations.length}</small></span>{pageAnnotations.map((annotation) => <article className="annotation-card" key={annotation.id}><span className={`annotation-card-mark ${annotation.color}`}>{annotation.type === 'highlight' ? '✳' : '▤'}</span><div><p>“{annotation.text}”</p>{annotation.note && <small>{annotation.note}</small>}</div><button onClick={() => removeAnnotation(annotation.id)} aria-label="Delete annotation" title="Delete annotation">×</button></article>)}</div>}
             <footer className="page-navigation"><button onClick={() => movePage(-1)} disabled={pageNumber <= 1}>← <span>Previous</span></button><div className="page-counter"><span>PAGE</span><input aria-label="Page number" type="number" min="1" max={pageCount} value={pageNumber} onChange={(event) => { const page = Number(event.target.value); if (page >= 1 && page <= pageCount) { stopSpeech(); setPageNumber(page) } }} /><span>of {pageCount}</span></div><button onClick={() => movePage(1)} disabled={pageNumber >= pageCount}><span>Next</span> →</button></footer>

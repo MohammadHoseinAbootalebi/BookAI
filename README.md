@@ -18,13 +18,13 @@ Run `./scripts/install-command.sh` once to install the `BookReader` command in `
 
 ## Read aloud
 
-**Browser voice** uses the browser's built-in speech synthesis and highlights the active text in blue as speech reports word boundaries. It reads the current page only. Available voices depend on the browser and operating system.
+**Browser voice** uses the browser's built-in speech synthesis and highlights the active word as speech reports word boundaries. Select text in the PDF to open a **Play** action that starts reading from the selected passage. It reads the rest of the current page. Available voices depend on the browser and operating system.
 
 **Kokoro voice** is optional. The FastAPI service does not load a model until a speech request is made. Download compatible Kokoro ONNX files from the [kokoro-onnx releases](https://github.com/thewh1teagle/kokoro-onnx) and place `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `./models`. This performs inference locally. Kokoro audio is generated in sentence groups and cached by book, page, voice, speed, and text in `./speech-cache`; later reads reuse the saved WAV files. Removing a book in the library removes its cache, and replacing an uploaded PDF invalidates its prior audio. Models that report durations (including the installed Kokoro v1.0 ONNX model) provide phoneme times, which the API combines into word intervals for playback highlighting. Models without duration outputs use an estimated progress indicator. Browser speech continues to use the browser's reported word boundaries.
 
 The reader checks whether both Kokoro files exist and reports when the voice is unavailable. After adding the files, reload the app; the models are loaded on the first Kokoro request.
 
-The browser voice is the lightweight default. Kokoro uses CPU and memory while generating audio; choose browser voice to avoid that additional load. Image-only PDFs need OCR before their text can be read aloud.
+The browser voice is the lightweight default. Kokoro uses CPU and memory while generating audio; choose browser voice to avoid that additional load. Image-only PDFs need OCR before their text can be read aloud. The active-word overlay follows the rendered PDF text at different zoom levels and stays translucent so the page text remains legible.
 
 ## Included
 
