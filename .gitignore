@@ -1,0 +1,10 @@
+books/*
+!books/.gitkeep
+models/*
+!models/.gitkeep
+node_modules/
+dist/
+__pycache__/
+.venv/
+*.py[cod]
+.DS_Store

@@ -1,0 +1,22 @@
+services:
+  reader:
+    build:
+      context: ./frontend
+    ports:
+      - "${BOOKREADER_BIND:-127.0.0.1}:${BOOKREADER_PORT:-4173}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      BOOKS_DIR: /data/books
+      MODELS_DIR: /data/models
+    volumes:
+      - ./books:/data/books
+      - ./models:/data/models:ro
+    expose:
+      - "8000"
+    restart: unless-stopped
