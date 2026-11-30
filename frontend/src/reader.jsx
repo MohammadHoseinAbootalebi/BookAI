@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import 'pdfjs-dist/web/pdf_viewer.css'
 
 const RANGE_SIZE = 256 * 1024
+const MAX_ZOOM = 3
 let pdfjsLib
 let TextLayer
 let pdfjsPromise
@@ -69,8 +70,10 @@ export default function App() {
   const documentRef = useRef(null)
   const utteranceRef = useRef(null)
   const audioRef = useRef(null)
+  const audioUrlsRef = useRef(new Set())
   const pageTextRef = useRef('')
   const loadTokenRef = useRef(0)
+  const speechGenerationRef = useRef(0)
 
   const refreshBooks = useCallback(async () => {
     try {
@@ -130,6 +133,7 @@ export default function App() {
   }, [])
 
   const stopSpeech = useCallback(() => {
+    speechGenerationRef.current += 1
     if ('speechSynthesis' in window) window.speechSynthesis.cancel()
     speechRequestRef.current?.abort()
     speechRequestRef.current = null
@@ -141,6 +145,8 @@ export default function App() {
       if (audioUrl.startsWith('blob:')) URL.revokeObjectURL(audioUrl)
       audioRef.current = null
     }
+    audioUrlsRef.current.forEach(URL.revokeObjectURL)
+    audioUrlsRef.current.clear()
     setPlaying(false)
     setSpeechStatus('')
     textLayerRef.current?.querySelectorAll('.speaking').forEach((element) => element.classList.remove('speaking'))
@@ -298,6 +304,17 @@ export default function App() {
     finally { setUploading(false) }
   }
 
+  const deleteBook = async (name) => {
+    if (!window.confirm(`Remove “${name}” and its saved speech audio?`)) return
+    try {
+      const response = await fetch(`/api/books/${encodeURIComponent(name)}`, { method: 'DELETE' })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || 'Could not remove this book.')
+      if (activeName === name) closeDocument()
+      await refreshBooks()
+    } catch (err) { setError(err.message || 'Could not remove this book.') }
+  }
+
   const readPage = async () => {
     if (playing) { stopSpeech(); return }
     const text = pageTextRef.current
@@ -356,33 +373,137 @@ export default function App() {
     }
     try {
       const controller = new AbortController()
+      const generation = ++speechGenerationRef.current
       speechRequestRef.current = controller
-      const response = await fetch('/api/speech', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice: 'af_sarah', speed: 1 }),
-        signal: controller.signal,
+      // Smaller sentence groups make the first sound arrive earlier; the next
+      // group is fetched while the current one plays to retain page order.
+      const sentences = text.match(/[^.!?]+[.!?]+["'”’)]*|[^.!?]+$/g)?.map((part) => part.trim()).filter(Boolean) || [text]
+      const chunks = sentences.flatMap((sentence) => {
+        if (sentence.length <= 420) return [sentence]
+        const parts = []
+        let part = ''
+        for (const word of sentence.split(/\s+/)) {
+          if (part && part.length + word.length + 1 > 420) {
+            parts.push(part)
+            part = ''
+          }
+          part = part ? `${part} ${word}` : word
+        }
+        if (part) parts.push(part)
+        return parts
       })
-      if (speechRequestRef.current !== controller) return
-      if (!response.ok) {
-        const result = await response.json().catch(() => ({}))
-        throw new Error(result.detail || 'Speech generation failed.')
+      const grouped = []
+      let group = ''
+      for (const sentence of chunks) {
+        if (group && group.length + sentence.length + 1 > 420) {
+          grouped.push(group)
+          group = ''
+        }
+        group = group ? `${group} ${sentence}` : sentence
       }
-      const url = URL.createObjectURL(await response.blob())
-      if (speechRequestRef.current !== controller) { URL.revokeObjectURL(url); return }
-      speechRequestRef.current = null
-      const audio = new Audio(url)
-      audioRef.current = audio
-      audio.ontimeupdate = () => {
-        if (!textLayerRef.current || !audio.duration) return
-        const elements = textLayerRef.current.querySelectorAll('span')
-        const index = Math.floor((audio.currentTime / audio.duration) * elements.length)
-        elements.forEach((element, i) => element.classList.toggle('speaking', i === index))
-        elements[index]?.scrollIntoView({ block: 'nearest' })
+      if (group) grouped.push(group)
+      const audioUrls = new Set()
+      audioUrlsRef.current = audioUrls
+      const fetchAudio = async (index) => {
+        const response = await fetch('/api/speech', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: grouped[index], voice: 'af_sarah', speed: 1, book: activeName, page: pageNumber, chunk: index }),
+          signal: controller.signal,
+        })
+        if (!response.ok) {
+          const result = await response.json().catch(() => ({}))
+          throw new Error(result.detail || 'Speech generation failed.')
+        }
+        const url = URL.createObjectURL(await response.blob())
+        audioUrls.add(url)
+        let timings = []
+        const timingResponse = await fetch('/api/speech/timings', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: grouped[index], voice: 'af_sarah', speed: 1, book: activeName, page: pageNumber, chunk: index }),
+          signal: controller.signal,
+        })
+        if (timingResponse.ok) timings = await timingResponse.json().catch(() => [])
+        return { url, timings }
       }
-      audio.onended = () => { URL.revokeObjectURL(url); audioRef.current = null; setPlaying(false); setSpeechStatus('Page finished.') }
-      audio.onerror = () => { URL.revokeObjectURL(url); audioRef.current = null; setPlaying(false); setSpeechStatus('Audio playback failed.') }
-      await audio.play()
-      setSpeechStatus('Reading this page…')
+      const findWord = (wordIndex) => {
+        const layer = textLayerRef.current
+        if (!layer) return
+        const walker = window.document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+        let node
+        let remaining = wordIndex
+        while ((node = walker.nextNode())) {
+          const matches = [...node.textContent.matchAll(/\S+/g)]
+          if (remaining < matches.length) {
+            const match = matches[remaining]
+            const range = window.document.createRange()
+            range.setStart(node, match.index)
+            range.setEnd(node, match.index + match[0].length)
+            if (window.CSS?.highlights && window.Highlight) {
+              window.CSS.highlights.set('bookreader-current-word', new window.Highlight(range))
+            } else {
+              node.parentElement?.classList.add('speaking')
+            }
+            node.parentElement?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+            return
+          }
+          remaining -= matches.length
+        }
+      }
+      const pageWords = text.match(/\S+/g) || []
+      const chunkWordOffsets = grouped.map((_, index) => grouped.slice(0, index).join(' ').match(/\S+/g)?.length || 0)
+      const playChunk = async (index, chunk) => {
+        const { url, timings } = chunk
+        if (generation !== speechGenerationRef.current || controller.signal.aborted) { URL.revokeObjectURL(url); return }
+        const audio = new Audio(url)
+        audioRef.current = audio
+        const chunkWords = grouped[index].match(/\S+/g) || []
+        let nextAudio = index + 1 < grouped.length
+          ? fetchAudio(index + 1).then((value) => ({ value }), (error) => ({ error }))
+          : null
+        audio.ontimeupdate = () => {
+          if (!audio.duration || !chunkWords.length) return
+          let word = Math.floor(audio.currentTime / audio.duration * chunkWords.length)
+          if (timings.length === chunkWords.length) {
+            const aligned = timings.findIndex((timing) => audio.currentTime >= timing.start && audio.currentTime < timing.end)
+            if (aligned >= 0) word = aligned
+            else if (audio.currentTime >= timings[timings.length - 1].end) word = chunkWords.length - 1
+          }
+          word = Math.max(0, Math.min(chunkWords.length - 1, word))
+          findWord(Math.min(pageWords.length - 1, chunkWordOffsets[index] + word))
+        }
+        audio.onended = async () => {
+          URL.revokeObjectURL(url)
+          audioUrls.delete(url)
+          if (generation !== speechGenerationRef.current || controller.signal.aborted) return
+          if (nextAudio) {
+            const result = await nextAudio
+            if (result.error) {
+              if (result.error.name !== 'AbortError') { speechRequestRef.current = null; setPlaying(false); setError(result.error.message) }
+            } else await playChunk(index + 1, result.value)
+          } else {
+            audioRef.current = null
+            speechRequestRef.current = null
+            audioUrls.forEach(URL.revokeObjectURL)
+            setPlaying(false)
+            setSpeechStatus('Page finished.')
+          }
+        }
+        audio.onerror = () => {
+          URL.revokeObjectURL(url)
+          audioUrls.delete(url)
+          if (generation !== speechGenerationRef.current) return
+          controller.abort()
+          speechRequestRef.current = null
+          audioRef.current = null
+          setPlaying(false)
+          setSpeechStatus('Audio playback failed.')
+        }
+        await audio.play()
+        setSpeechStatus('Reading this page…')
+      }
+      const firstChunk = await fetchAudio(0)
+      if (generation !== speechGenerationRef.current) { URL.revokeObjectURL(firstChunk.url); return }
+      await playChunk(0, firstChunk)
     } catch (err) {
       if (err.name === 'AbortError') return
       speechRequestRef.current = null
@@ -420,10 +541,13 @@ export default function App() {
         </label>
         <div className="book-list">
           {books.map((book) => (
-            <button key={book.name} className={`book-item ${activeName === book.name ? 'active' : ''}`} onClick={() => openBook(book.name)}>
-              <span className="book-cover"><span>PDF</span></span>
-              <span className="book-meta"><strong>{book.name.replace(/\.pdf$/i, '')}</strong><small>{formatSize(book.size)}</small></span>
-            </button>
+            <div key={book.name} className={`book-row ${activeName === book.name ? 'active' : ''}`}>
+              <button className="book-item" onClick={() => openBook(book.name)}>
+                <span className="book-cover"><span>PDF</span></span>
+                <span className="book-meta"><strong>{book.name.replace(/\.pdf$/i, '')}</strong><small>{formatSize(book.size)}</small></span>
+              </button>
+              <button className="book-remove" onClick={() => deleteBook(book.name)} aria-label={`Remove ${book.name}`} title="Remove book">×</button>
+            </div>
           ))}
           {!books.length && <p className="empty-library">Your next chapter starts here.<br />Add a PDF to begin.</p>}
         </div>
@@ -433,7 +557,7 @@ export default function App() {
       <section className="workspace">
         <header className="topbar">
           <div className="breadcrumbs"><span>Library</span><span className="crumb-slash">/</span><strong>{activeName ? activeName.replace(/\.pdf$/i, '') : 'Reading room'}</strong></div>
-          {document && <div className="top-actions"><button className="quiet-button" onClick={() => { setScale((s) => Math.max(.75, +(s - .1).toFixed(2))); stopSpeech() }} aria-label="Zoom out">−</button><span className="zoom-label">{Math.round(scale * 100)}%</span><button className="quiet-button" onClick={() => { setScale((s) => Math.min(1.5, +(s + .1).toFixed(2))); stopSpeech() }} aria-label="Zoom in">+</button><span className="action-divider" /><button className="quiet-button fullscreen-button" onClick={toggleFullscreen}>{fullscreen ? '↙' : '⛶'}<span>{fullscreen ? 'Exit focus' : 'Focus mode'}</span></button></div>}
+          {document && <div className="top-actions"><button className="quiet-button" onClick={() => { setScale((s) => Math.max(.75, +(s - .1).toFixed(2))); stopSpeech() }} aria-label="Zoom out">−</button><span className="zoom-label">{Math.round(scale * 100)}%</span><button className="quiet-button" onClick={() => { setScale((s) => Math.min(MAX_ZOOM, +(s + .1).toFixed(2))); stopSpeech() }} aria-label="Zoom in" title={`Zoom in (maximum ${MAX_ZOOM * 100}%)`}>+</button><span className="action-divider" /><button className="quiet-button fullscreen-button" onClick={toggleFullscreen}>{fullscreen ? '↙' : '⛶'}<span>{fullscreen ? 'Exit focus' : 'Focus mode'}</span></button></div>}
           <button className="theme-toggle" onClick={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}><span aria-hidden="true">{theme === 'light' ? '☾' : '☀'}</span><span className="theme-label">{theme === 'light' ? 'Dark' : 'Light'}</span></button>
         </header>
 

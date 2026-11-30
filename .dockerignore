@@ -5,3 +5,4 @@ __pycache__
 .venv
 books/*
 models/*
+speech-cache/*

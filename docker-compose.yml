@@ -30,9 +30,11 @@ services:
     environment:
       BOOKS_DIR: /data/books
       MODELS_DIR: /data/models
+      SPEECH_CACHE_DIR: /data/speech-cache
     volumes:
       - ./books:/data/books
       - ./models:/data/models:ro
+      - ./speech-cache:/data/speech-cache
     expose:
       - "8000"
     restart: unless-stopped

@@ -2,6 +2,8 @@ books/*
 !books/.gitkeep
 models/*
 !models/.gitkeep
+speech-cache/*
+!speech-cache/.gitkeep
 node_modules/
 dist/
 __pycache__/
