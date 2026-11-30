@@ -34,7 +34,8 @@ def safe_book_path(filename: str) -> Path:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "kokoro_loaded": _kokoro is not None}
+    models_available = (MODELS_DIR / "kokoro-v1.0.onnx").is_file() and (MODELS_DIR / "voices-v1.0.bin").is_file()
+    return {"status": "ok", "kokoro_loaded": _kokoro is not None, "kokoro_available": models_available}
 
 
 @app.get("/api/books")

@@ -22,12 +22,15 @@ Run `./scripts/install-command.sh` once to install the `BookReader` command in `
 
 **Kokoro voice** is optional. The FastAPI service does not load a model until a speech request is made. Download compatible Kokoro ONNX files from the [kokoro-onnx releases](https://github.com/thewh1teagle/kokoro-onnx) and place `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `./models`. This performs inference locally. Kokoro returns page audio rather than word timestamps, so its blue highlight is a best-effort progress indicator—not true word alignment. For genuine word-level synchronization with Kokoro, a timestamp/alignment source is needed.
 
+The reader checks whether both Kokoro files exist and reports when the voice is unavailable. After adding the files, reload the app; the models are loaded on the first Kokoro request.
+
 The browser voice is the lightweight default. Kokoro uses CPU and memory while generating audio; choose browser voice to avoid that additional load. Image-only PDFs need OCR before their text can be read aloud.
 
 ## Included
 
 - On-demand PDF byte ranges, current-page rendering and 1.5× maximum device-pixel canvas scale.
 - Page navigation, zoom, focus mode, responsive layout, and per-book reading position saved in local browser storage.
+- Light/dark theme selection and text-selection highlights/notes saved locally in the browser. Annotations are reader overlays and do not modify or export changes into the original PDF.
 - Disk-streamed PDF uploads and range-serving FastAPI endpoint.
 - Optional local Kokoro TTS, initialized only on demand and run with one API worker.
 - No persistent database, external AI service, or authentication. Keep the app bound to a trusted local network; it is intended for personal use.

@@ -30,6 +30,14 @@ function getStoredProgress(name) {
   try { return Number(localStorage.getItem(`bookreader-page:${name}`)) || 1 } catch { return 1 }
 }
 
+function getStoredAnnotations() {
+  try { return JSON.parse(localStorage.getItem('bookreader-annotations') || '{}') } catch { return {} }
+}
+
+function getStoredTheme() {
+  try { return localStorage.getItem('bookreader-theme') === 'dark' ? 'dark' : 'light' } catch { return 'light' }
+}
+
 export default function App() {
   const [books, setBooks] = useState([])
   const [activeName, setActiveName] = useState('')
@@ -45,6 +53,12 @@ export default function App() {
   const [speechReady, setSpeechReady] = useState(false)
   const [scale, setScale] = useState(1)
   const [fullscreen, setFullscreen] = useState(false)
+  const [theme, setTheme] = useState(getStoredTheme)
+  const [annotations, setAnnotations] = useState(getStoredAnnotations)
+  const [hasSelection, setHasSelection] = useState(false)
+  const [selectedText, setSelectedText] = useState('')
+  const [selectedRects, setSelectedRects] = useState([])
+  const [kokoroAvailable, setKokoroAvailable] = useState(null)
   const canvasRef = useRef(null)
   const textLayerRef = useRef(null)
   const viewerRef = useRef(null)
@@ -67,6 +81,47 @@ export default function App() {
   }, [])
 
   useEffect(() => { refreshBooks() }, [refreshBooks])
+
+  useEffect(() => {
+    fetch('/api/health').then((response) => response.ok ? response.json() : null)
+      .then((health) => { if (health) setKokoroAvailable(Boolean(health.kokoro_available)) })
+      .catch(() => setKokoroAvailable(false))
+  }, [])
+
+  useEffect(() => {
+    window.document.documentElement.dataset.theme = theme
+    try { localStorage.setItem('bookreader-theme', theme) } catch { /* storage is optional */ }
+  }, [theme])
+
+  useEffect(() => {
+    try { localStorage.setItem('bookreader-annotations', JSON.stringify(annotations)) } catch { /* storage is optional */ }
+  }, [annotations])
+
+  useEffect(() => {
+    const updateSelection = () => {
+      const selection = window.getSelection()
+      const text = selection?.toString().trim() || ''
+      const page = documentRef.current && window.document.querySelector('.page-wrap')
+      if (!text || !selection?.rangeCount || !page || !textLayerRef.current?.contains(selection.anchorNode)) {
+        setHasSelection(false)
+        setSelectedText('')
+        setSelectedRects([])
+        return
+      }
+      const pageRect = page.getBoundingClientRect()
+      const rects = [...selection.getRangeAt(0).getClientRects()].map((rect) => ({
+        x: (rect.left - pageRect.left) / pageRect.width,
+        y: (rect.top - pageRect.top) / pageRect.height,
+        width: rect.width / pageRect.width,
+        height: rect.height / pageRect.height,
+      })).filter((rect) => rect.width > 0 && rect.height > 0)
+      setHasSelection(rects.length > 0)
+      setSelectedText(text)
+      setSelectedRects(rects)
+    }
+    window.document.addEventListener('selectionchange', updateSelection)
+    return () => window.document.removeEventListener('selectionchange', updateSelection)
+  }, [])
 
   useEffect(() => {
     const updateFullscreen = () => setFullscreen(Boolean(window.document.fullscreenElement))
@@ -199,6 +254,33 @@ export default function App() {
     if (!activeName || !pageCount) return
     try { localStorage.setItem(`bookreader-page:${activeName}`, String(pageNumber)) } catch { /* storage is optional */ }
   }, [activeName, pageNumber, pageCount])
+
+  const addAnnotation = (type) => {
+    if (!activeName || !selectedText || !selectedRects.length) return
+    const note = type === 'note' ? window.prompt('Add a note for this passage:')?.trim() : ''
+    if (type === 'note' && !note) return
+    const key = activeName
+    const annotation = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      page: pageNumber,
+      type,
+      text: selectedText,
+      note,
+      rects: selectedRects,
+      color: type === 'highlight' ? 'gold' : 'sage',
+    }
+    setAnnotations((current) => ({ ...current, [key]: [...(current[key] || []), annotation] }))
+    window.getSelection()?.removeAllRanges()
+    setHasSelection(false)
+    setSelectedText('')
+    setSelectedRects([])
+  }
+
+  const removeAnnotation = (id) => {
+    setAnnotations((current) => ({ ...current, [activeName]: (current[activeName] || []).filter((annotation) => annotation.id !== id) }))
+  }
+
+  const pageAnnotations = annotations[activeName]?.filter((annotation) => annotation.page === pageNumber) || []
 
   const upload = async (file) => {
     if (!file) return
@@ -352,18 +434,27 @@ export default function App() {
         <header className="topbar">
           <div className="breadcrumbs"><span>Library</span><span className="crumb-slash">/</span><strong>{activeName ? activeName.replace(/\.pdf$/i, '') : 'Reading room'}</strong></div>
           {document && <div className="top-actions"><button className="quiet-button" onClick={() => { setScale((s) => Math.max(.75, +(s - .1).toFixed(2))); stopSpeech() }} aria-label="Zoom out">−</button><span className="zoom-label">{Math.round(scale * 100)}%</span><button className="quiet-button" onClick={() => { setScale((s) => Math.min(1.5, +(s + .1).toFixed(2))); stopSpeech() }} aria-label="Zoom in">+</button><span className="action-divider" /><button className="quiet-button fullscreen-button" onClick={toggleFullscreen}>{fullscreen ? '↙' : '⛶'}<span>{fullscreen ? 'Exit focus' : 'Focus mode'}</span></button></div>}
+          <button className="theme-toggle" onClick={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}><span aria-hidden="true">{theme === 'light' ? '☾' : '☀'}</span><span className="theme-label">{theme === 'light' ? 'Dark' : 'Light'}</span></button>
         </header>
 
         {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
 
         {document ? (
           <div className="reader-view" ref={viewerRef}>
-            <div className="reader-heading"><div><span className="eyebrow">NOW READING</span><h1>{activeName.replace(/\.pdf$/i, '')}</h1><p>{pageCount.toLocaleString()} pages <span>·</span> Pick up where you left off</p></div><div className="read-controls"><select value={speechMode} onChange={(event) => { stopSpeech(); setSpeechMode(event.target.value) }} aria-label="Speech engine"><option value="browser">Browser voice</option><option value="kokoro">Kokoro voice</option></select><button className={`listen-button ${playing ? 'is-playing' : ''}`} onClick={readPage} disabled={busy || (!speechReady && !playing)}>{playing ? <><span className="pause-icon">Ⅱ</span> Stop reading</> : <><span>▶</span> Read this page</>}</button></div></div>
+            <div className="reader-heading"><div><span className="eyebrow">NOW READING</span><h1>{activeName.replace(/\.pdf$/i, '')}</h1><p>{pageCount.toLocaleString()} pages <span>·</span> Pick up where you left off</p></div><div className="read-controls"><select value={speechMode} onChange={(event) => { stopSpeech(); setSpeechMode(event.target.value) }} aria-label="Speech engine"><option value="browser">Browser voice</option><option value="kokoro">Kokoro voice{kokoroAvailable === false ? ' · models missing' : ''}</option></select><button className={`listen-button ${playing ? 'is-playing' : ''}`} onClick={readPage} disabled={busy || (!speechReady && !playing) || (speechMode === 'kokoro' && kokoroAvailable === false)}>{playing ? <><span className="pause-icon">Ⅱ</span> Stop reading</> : <><span>▶</span> Read this page</>}</button></div></div>
             {speechStatus && <div className="speech-status" aria-live="polite"><span className={playing ? 'status-wave' : ''}>{playing ? '♫' : '✓'}</span>{speechStatus}</div>}
+            {speechMode === 'kokoro' && kokoroAvailable === false && <div className="kokoro-notice" role="status">Kokoro is not installed. Add <code>kokoro-v1.0.onnx</code> and <code>voices-v1.0.bin</code> to <code>./models</code>, then reload BookReader.</div>}
+            <div className="annotation-tools" aria-label="PDF annotations">
+              <span className="annotation-label">ANNOTATE</span>
+              <button onClick={() => addAnnotation('highlight')} disabled={!hasSelection} title="Select text on the page, then add a highlight">✳ <span>Highlight selection</span></button>
+              <button onClick={() => addAnnotation('note')} disabled={!hasSelection} title="Select text on the page, then add a note">▤ <span>Add note</span></button>
+              <span className="annotation-hint">Select text on the page to annotate</span>
+            </div>
           <div className="page-stage" ref={stageRef}>
               {busy && <div className="loading-state"><span className="spinner" />Opening your book…</div>}
-              <div className="page-wrap" style={{ display: busy ? 'none' : 'block' }}><canvas ref={canvasRef} /><div ref={textLayerRef} className="textLayer" /></div>
+              <div className="page-wrap" style={{ display: busy ? 'none' : 'block' }}><canvas ref={canvasRef} /><div ref={textLayerRef} className="textLayer" />{pageAnnotations.map((annotation) => annotation.rects.map((rect, index) => <span key={`${annotation.id}-${index}`} className={`annotation-mark ${annotation.color}`} style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%`, height: `${rect.height * 100}%` }} title={annotation.note || annotation.text} />))}</div>
             </div>
+            {pageAnnotations.length > 0 && <div className="annotation-list" aria-label="Annotations on this page"><span className="annotation-list-title">ON THIS PAGE <small>{pageAnnotations.length}</small></span>{pageAnnotations.map((annotation) => <article className="annotation-card" key={annotation.id}><span className={`annotation-card-mark ${annotation.color}`}>{annotation.type === 'highlight' ? '✳' : '▤'}</span><div><p>“{annotation.text}”</p>{annotation.note && <small>{annotation.note}</small>}</div><button onClick={() => removeAnnotation(annotation.id)} aria-label="Delete annotation" title="Delete annotation">×</button></article>)}</div>}
             <footer className="page-navigation"><button onClick={() => movePage(-1)} disabled={pageNumber <= 1}>← <span>Previous</span></button><div className="page-counter"><span>PAGE</span><input aria-label="Page number" type="number" min="1" max={pageCount} value={pageNumber} onChange={(event) => { const page = Number(event.target.value); if (page >= 1 && page <= pageCount) { stopSpeech(); setPageNumber(page) } }} /><span>of {pageCount}</span></div><button onClick={() => movePage(1)} disabled={pageNumber >= pageCount}><span>Next</span> →</button></footer>
           </div>
         ) : (
